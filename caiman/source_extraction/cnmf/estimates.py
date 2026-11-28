@@ -1267,7 +1267,7 @@ class Estimates(object):
                                  g=self.g, thr=params.get('merging', 'merge_thr'), mx=mx,
                                  fast_merge=fast_merge, merge_parallel=params.get('merging', 'merge_parallel'))
 
-    def manual_merge(self, components, params):
+    def manual_merge(self, components, params) -> np.ndarray:
         ''' merge a given list of components. The indices
         of components are pythonic, i.e., they start from 0. Moreover,
         the indices refer to the absolute indices, i.e., the indices before
@@ -1288,19 +1288,24 @@ class Estimates(object):
             params: params object
 
         Returns:
-            self: estimates object
+            index_map: np.ndarray
+                int vector of length equal to the original number of components, mapping
+                each index to the index of the component it was moved to or merged into,
+                or -1 if the component was removed due to being empty.
         '''
         logger = logging.getLogger("caiman")
 
-        ln = np.sum(np.array([len(comp) for comp in components]))
-        ids = set.union(*[set(comp) for comp in components])
-        if ln != len(ids):
+        comps_cat = np.hstack(components)
+        merged_neurons = np.unique(comps_cat)
+        if comps_cat.size != merged_neurons.size:
             raise Exception('The given list contains duplicate entries')
+        
+        nr, T = self.C.shape
+        kept_neurons = np.setdiff1d(list(range(nr)), merged_neurons)
 
         p = params.temporal['p']
         nbmrg = len(components)   # number of merging operations
         d = self.A.shape[0]
-        T = self.C.shape[1]
         # we initialize the values
         A_merged = scipy.sparse.lil_matrix((d, nbmrg))
         C_merged = np.zeros((nbmrg, T))
@@ -1310,12 +1315,19 @@ class Estimates(object):
         c1_merged = np.zeros((nbmrg, 1))
         sn_merged = np.zeros((nbmrg, 1))
         g_merged = np.zeros((nbmrg, p))
-        merged_ROIs = []
+        
+        # keep track of which components are empty as we go
+        empty = np.zeros(nbmrg, dtype=bool)
 
+        # create index map
+        index_map = np.zeros(nr, dtype=int)
+        # indices of comps that were left alone get new consecutive indices
+        index_map[kept_neurons] = np.arange(len(kept_neurons), dtype=int)
+
+        new_comp_ind = len(kept_neurons)  # counter
         for i in range(nbmrg):
             merged_ROI = list(set(components[i]))
-            logger.info(f'Merging components {merged_ROI}')
-            merged_ROIs.append(merged_ROI)
+            comps_str = ", ".join(str(comp) for comp in merged_ROI)
 
             Acsc = self.A.tocsc()[:, merged_ROI]
             Ctmp = np.array(self.C[merged_ROI]) + np.array(self.YrA[merged_ROI])
@@ -1325,21 +1337,30 @@ class Estimates(object):
             indx = np.argmax(C_to_norm)
             g_idx = [merged_ROI[indx]]
             fast_merge = True
-            bm, cm, computedA, computedC, gm, \
-            sm, ss, yra = merge_iteration(Acsc, C_to_norm, Ctmp, fast_merge,
-                                          None, g_idx, indx, params.temporal)
+            bm, cm, computedA, computedC, gm, sm, ss, yra = merge_iteration(
+                Acsc, C_to_norm, Ctmp, fast_merge, None, g_idx, indx, params.temporal)
 
-            A_merged[:, i] = computedA[:, np.newaxis]
-            C_merged[i, :] = computedC
-            R_merged[i, :] = yra
-            S_merged[i, :] = ss[:T]
-            bl_merged[i] = bm
-            c1_merged[i] = cm
-            sn_merged[i] = sm
-            g_merged[i, :] = gm
+            if np.sum(computedA) == 0 or np.sum(computedC) == 0:
+                empty[i] = True
+                index_map[merged_ROI] = -1  # set discarded components to -1
+                logger.warning(f'Discarding components {comps_str} becasuse the merged component would be empty')
 
-        empty = np.ravel((C_merged.sum(1) == 0) + (A_merged.sum(0) == 0))
+            else:
+                A_merged[:, i] = computedA[:, np.newaxis]
+                C_merged[i, :] = computedC
+                R_merged[i, :] = yra
+                S_merged[i, :] = ss[:T]
+                bl_merged[i] = bm
+                c1_merged[i] = cm
+                sn_merged[i] = sm
+                g_merged[i, :] = gm
+                index_map[merged_ROI] = new_comp_ind
+                logger.info(f'New component {new_comp_ind} from merging {comps_str}')
+
+                new_comp_ind += 1
+
         nbmrg -= sum(empty)
+        assert len(kept_neurons) + nbmrg == new_comp_ind, "component index logic bug"
         if np.any(empty):
             A_merged = A_merged[:, ~empty]
             C_merged = C_merged[~empty]
@@ -1350,47 +1371,42 @@ class Estimates(object):
             sn_merged = sn_merged[~empty]
             g_merged = g_merged[~empty]
 
-        neur_id = np.unique(np.hstack(merged_ROIs))
-        nr = self.C.shape[0]
-        good_neurons = np.setdiff1d(list(range(nr)), neur_id)
-        if self.idx_components is not None:
-            new_indices = list(range(len(good_neurons),
-                                     len(good_neurons) + nbmrg))
+        new_indices = list(range(len(kept_neurons), len(kept_neurons) + nbmrg))        
 
-            mapping_mat = np.zeros(nr)
-            mapping_mat[good_neurons] = np.arange(len(good_neurons), dtype=int)
-            gn_ = good_neurons.tolist()
-            new_idx = [mapping_mat[i] for i in self.idx_components if i in gn_]
-            new_idx_bad = [mapping_mat[i] for i in self.idx_components_bad if i in gn_]
+        if self.idx_components is not None:
+            gn_ = kept_neurons.tolist()
+            new_idx = [index_map[i] for i in self.idx_components if i in gn_]
+            new_idx_bad = [index_map[i] for i in self.idx_components_bad if i in gn_]
             new_idx.sort()
             new_idx_bad.sort()
             self.idx_components = np.array(new_idx + new_indices, dtype=int)
             self.idx_components_bad = np.array(new_idx_bad, dtype=int)
 
-        self.A = scipy.sparse.hstack((self.A.tocsc()[:, good_neurons],
+        self.A = scipy.sparse.hstack((self.A.tocsc()[:, kept_neurons],
                                       A_merged.tocsc()))
-        self.C = np.vstack((self.C[good_neurons, :], C_merged))
+        self.C = np.vstack((self.C[kept_neurons, :], C_merged))
         # we continue for the variables
         if self.YrA is not None:
-            self.YrA = np.vstack((self.YrA[good_neurons, :], R_merged))
+            self.YrA = np.vstack((self.YrA[kept_neurons, :], R_merged))
             self.R = self.YrA
         if self.S is not None:
-            self.S = np.vstack((self.S[good_neurons, :], S_merged))
+            self.S = np.vstack((self.S[kept_neurons, :], S_merged))
         if self.bl is not None:
-            self.bl = np.hstack((self.bl[good_neurons],
+            self.bl = np.hstack((self.bl[kept_neurons],
                                  np.array(bl_merged).flatten()))
         if self.c1 is not None:
-            self.c1 = np.hstack((self.c1[good_neurons],
+            self.c1 = np.hstack((self.c1[kept_neurons],
                                  np.array(c1_merged).flatten()))
         if self.neurons_sn is not None:
-            self.neurons_sn = np.hstack((self.neurons_sn[good_neurons],
+            self.neurons_sn = np.hstack((self.neurons_sn[kept_neurons],
                                  np.array(sn_merged).flatten()))
         if self.g is not None:
-            self.g = np.vstack((np.vstack(self.g)[good_neurons], g_merged))
-        self.nr = nr - len(neur_id) + len(C_merged)
+            self.g = np.vstack((np.vstack(self.g)[kept_neurons], g_merged))
+        self.nr = nr - len(merged_neurons) + len(C_merged)
         if self.coordinates is not None:
             self.coordinates = caiman.utils.visualization.get_contours(self.A,\
                                 self.dims, thr_method='max', thr='0.2')
+        return index_map
 
     def threshold_spatial_components(self, maxthr=0.25, dview=None):
         ''' threshold spatial components. See parameters of
