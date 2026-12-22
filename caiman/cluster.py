@@ -44,7 +44,7 @@ def start_server(ipcluster: str = "ipcluster", ncpus: Optional[int] = None) -> N
         subprocess.Popen(f"ipcluster start -n {ncpus}", shell=True, close_fds=(os.name != 'nt'))
     else:
         subprocess.Popen(shlex.split(f"{ipcluster} start -n {ncpus}"),
-                         shell=True,
+                         shell=False,
                          close_fds=(os.name != 'nt'))
     time.sleep(1.5)
     # Check that all processes have started
@@ -84,7 +84,7 @@ def stop_server(ipcluster: str = 'ipcluster', pdir: Optional[str] = None, profil
                                     close_fds=(os.name != 'nt'))
         else:
             proc = subprocess.Popen(shlex.split(ipcluster + " stop"),
-                                    shell=True,
+                                    shell=False,
                                     stderr=subprocess.PIPE,
                                     close_fds=(os.name != 'nt'))
         assert proc.stderr is not None, 'Should have stderr when using PIPE'
